@@ -50,6 +50,20 @@ HANDBOOK_SCHEMA = "soma.handbook/0.1-draft"
 MANIFEST_SCHEMA = "soma.handbook_manifest/0.1-draft"
 
 _INT_SUFFIX_RE = re.compile(r"(?:u|i)(?:8|16|32|64|128|size)$")
+_INT_TYPE_MAP: dict[str, tuple[bool, int]] = {
+    "u8": (False, 8),
+    "u16": (False, 16),
+    "u32": (False, 32),
+    "u64": (False, 64),
+    "u128": (False, 128),
+    "i8": (True, 8),
+    "i16": (True, 16),
+    "i32": (True, 32),
+    "i64": (True, 64),
+    "i128": (True, 128),
+}
+_UNKNOWN_WIDTH = (-1,)
+_TYPE_ERROR = (-2,)
 _IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
 
 _REPR_ATTR_RE = re.compile(r"#\[repr\(((?:[^()]+|\([^()]*\))+)\)\]")
@@ -275,26 +289,38 @@ def mask_rust_comments_and_strings(src: str) -> str:
 # ---------------------------------------------------------------- safe const evaluator
 
 
-def _parse_int_literal(tok: str) -> int | None:
+def _parse_int_literal_with_type(
+    tok: str,
+) -> tuple[int, tuple[bool, int] | tuple[int] | None] | None:
     t = tok.strip()
     if len(t) == 4 and t.startswith("b'") and t.endswith("'"):
-        return ord(t[2])
+        return ord(t[2]), (False, 8)
     t = t.replace("_", "")
-    t = _INT_SUFFIX_RE.sub("", t)
+    sm = _INT_SUFFIX_RE.search(t)
+    ty: tuple[bool, int] | tuple[int] | None = None
+    if sm:
+        suf = sm.group(0)
+        ty = _INT_TYPE_MAP.get(suf, _UNKNOWN_WIDTH)
+        t = t[: sm.start()]
     if not t:
         return None
     try:
         if t.startswith(("0x", "0X")):
-            return int(t, 16)
+            return int(t, 16), ty
         if t.startswith(("0b", "0B")):
-            return int(t, 2)
+            return int(t, 2), ty
         if t.startswith(("0o", "0O")):
-            return int(t, 8)
+            return int(t, 8), ty
         if t.isdigit():
-            return int(t, 10)
+            return int(t, 10), ty
     except ValueError:
         return None
     return None
+
+
+def _parse_int_literal(tok: str) -> int | None:
+    parsed = _parse_int_literal_with_type(tok)
+    return parsed[0] if parsed is not None else None
 
 
 def _strip_trailing_line_comment(s: str) -> str:
@@ -319,8 +345,48 @@ def _strip_trailing_line_comment(s: str) -> str:
     return s.rstrip()
 
 
+_I32_TYPE: tuple[bool, int] = (True, 32)
+
+
+def _int_bounds(ty: tuple[bool, int]) -> tuple[int, int]:
+    signed, bits = ty
+    if signed:
+        return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    return 0, (1 << bits) - 1
+
+
+def _check_int_range(val: int, ty: tuple[bool, int] | tuple[int] | None) -> int:
+    if ty is not None and ty is not _UNKNOWN_WIDTH and ty is not _TYPE_ERROR:
+        lo, hi = _int_bounds(ty)
+        if val < lo or val > hi:
+            raise ValueError("integer out of range for type")
+    return val
+
+
+def _wrap_to_int_type(val: int, ty: tuple[bool, int]) -> int:
+    signed, bits = ty
+    mask = (1 << bits) - 1
+    u = val & mask
+    if signed and (u & (1 << (bits - 1))):
+        return u - (1 << bits)
+    return u
+
+
 class _ConstExprParser:
-    """Tiny safe recursive-descent evaluator for pure Rust integer constant expressions."""
+    """Tiny safe recursive-descent evaluator for pure Rust integer constant expressions.
+
+    Parses into a lightweight AST first so integer type propagation matches Rust:
+      - Non-shift binary ops (`|`, `^`, `&`, `+`, `-`, `*`, `/`, `%`) unify operand types
+        bidirectionally (e.g. `(!0) + 0u16` infers `u16` for `!0`) and reject overflow.
+      - Shift RHS (`<<`, `>>`) is typed independently from the LHS and enclosing constant
+        type, defaulting unconstrained `{integer}` expressions to `i32` (matching `rustc`,
+        so `const X: u8 = 1 << ((!0 >> 8) & 1);` evaluates to `2`, not `1`).
+      - Shift results wrap/sign-extend to the LHS integer width when known (matching `rustc`).
+      - Unary `+` is rejected; unary `-` is rejected on unsigned types; literals are
+        range-checked against their inferred `(signed, bits)` width.
+      - Standalone unsuffixed expressions with no enclosing type keep unknown width
+        (so `eval_pure_int_expr("!0")` still returns `None`).
+    """
 
     _TOK_RE = re.compile(
         r"\s*(0[xX][0-9a-fA-F_]+(?:[ui](?:8|16|32|64|128|size))?|"
@@ -330,8 +396,11 @@ class _ConstExprParser:
         r"<<|>>|[()+\-*/%|&^!])"
     )
 
-    def __init__(self, expr: str) -> None:
+    def __init__(self, expr: str, default_type: str | None = None) -> None:
         self.tokens: list[str] = []
+        self.default_type: tuple[bool, int] | None = (
+            _INT_TYPE_MAP.get(default_type.strip()) if default_type else None
+        )
         pos = 0
         n = len(expr)
         while pos < n:
@@ -346,13 +415,151 @@ class _ConstExprParser:
             pos = m.end()
         self.i = 0
 
+    @staticmethod
+    def _merge_types(
+        lt: tuple[bool, int] | tuple[int] | None,
+        rt: tuple[bool, int] | tuple[int] | None,
+    ) -> tuple[bool, int] | tuple[int] | None:
+        if lt is _TYPE_ERROR or rt is _TYPE_ERROR:
+            return _TYPE_ERROR
+        if lt is None:
+            return rt
+        if rt is None:
+            return lt
+        return lt if lt == rt else _TYPE_ERROR
+
+    @classmethod
+    def _infer_ty(cls, node: tuple[Any, ...]) -> tuple[bool, int] | tuple[int] | None:
+        tag = node[0]
+        if tag == "lit":
+            return node[2]
+        if tag == "unary":
+            return cls._infer_ty(node[2])
+        op, lhs, rhs = node[1], node[2], node[3]
+        if op in ("<<", ">>"):
+            # Shift result type depends solely on LHS; RHS has its own independent type.
+            return cls._infer_ty(lhs)
+        return cls._merge_types(cls._infer_ty(lhs), cls._infer_ty(rhs))
+
+    def _eval(
+        self,
+        node: tuple[Any, ...],
+        expected_ty: tuple[bool, int] | tuple[int] | None,
+    ) -> tuple[int, tuple[bool, int] | tuple[int] | None]:
+        tag = node[0]
+        if tag == "lit":
+            val, ty = node[1], node[2]
+            eff = ty if ty is not None else expected_ty
+            return _check_int_range(val, eff), eff
+        if tag == "unary":
+            op, sub = node[1], node[2]
+            if op == "+":
+                raise ValueError("unary '+' is not supported in Rust")
+            if op == "-":
+                if sub[0] == "lit":
+                    val, ty = sub[1], sub[2]
+                    eff = ty if ty is not None else expected_ty
+                    if eff is not None and eff is not _UNKNOWN_WIDTH:
+                        signed, _ = eff
+                        if not signed:
+                            raise ValueError("cannot apply unary '-' to unsigned type")
+                    res = -val
+                    return _check_int_range(res, eff), eff
+                v, ty = self._eval(sub, expected_ty)
+                eff = ty if ty is not None else expected_ty
+                if eff is not None and eff is not _UNKNOWN_WIDTH:
+                    signed, _ = eff
+                    if not signed:
+                        raise ValueError("cannot apply unary '-' to unsigned type")
+                return _check_int_range(-v, eff), eff
+            v, ty = self._eval(sub, expected_ty)
+            eff = ty if ty is not None else expected_ty
+            if eff is None or eff is _UNKNOWN_WIDTH:
+                raise ValueError("bitwise complement requires known integer width")
+            _check_int_range(v, eff)
+            signed, bits = eff
+            if signed:
+                return ~v, eff
+            mask = (1 << bits) - 1
+            return mask ^ v, eff
+
+        op, lhs, rhs = node[1], node[2], node[3]
+        if op in ("<<", ">>"):
+            lv, lt = self._eval(lhs, expected_ty)
+            # RHS must NOT inherit enclosing default_type or LHS type.
+            rhs_inner = self._infer_ty(rhs)
+            if rhs_inner is _TYPE_ERROR:
+                raise ValueError("mismatched integer types in shift count")
+            rhs_ty: tuple[bool, int] | tuple[int] = (
+                _I32_TYPE if rhs_inner is None else rhs_inner
+            )
+            rv, rt = self._eval(rhs, rhs_ty)
+            if rt is _TYPE_ERROR:
+                raise ValueError("mismatched integer types in shift count")
+            if lt is not None and lt is not _UNKNOWN_WIDTH:
+                _, bits = lt
+                if rv < 0 or rv >= bits:
+                    raise ValueError("shift out of bounds for integer width")
+                raw = (lv << rv) if op == "<<" else (lv >> rv)
+                return _wrap_to_int_type(raw, lt), lt
+            if rv < 0 or rv > 128:
+                raise ValueError("shift out of bounds")
+            return ((lv << rv) if op == "<<" else (lv >> rv)), lt
+
+        local_ty = self._merge_types(self._infer_ty(lhs), self._infer_ty(rhs))
+        if expected_ty is None:
+            sub_ty = local_ty
+        elif local_ty is None:
+            sub_ty = expected_ty
+        else:
+            sub_ty = self._merge_types(expected_ty, local_ty)
+        if sub_ty is _TYPE_ERROR:
+            raise ValueError("mismatched integer types")
+        lv, lt = self._eval(lhs, sub_ty)
+        rv, rt = self._eval(rhs, sub_ty)
+        res_ty = self._merge_types(lt, rt)
+        if op == "|":
+            return lv | rv, res_ty
+        if op == "^":
+            return lv ^ rv, res_ty
+        if op == "&":
+            return lv & rv, res_ty
+        if op == "+":
+            return _check_int_range(lv + rv, res_ty), res_ty
+        if op == "-":
+            return _check_int_range(lv - rv, res_ty), res_ty
+        if op == "*":
+            return _check_int_range(lv * rv, res_ty), res_ty
+        if op == "/":
+            # Truncating integer division matching Rust semantics (exact for arbitrary-precision ints).
+            sign = -1 if (lv < 0) ^ (rv < 0) else 1
+            res = sign * (abs(lv) // abs(rv))
+            return _check_int_range(res, res_ty), res_ty
+        # Truncating remainder matching Rust semantics (sign follows dividend).
+        if res_ty is not None and res_ty is not _UNKNOWN_WIDTH:
+            signed, bits = res_ty
+            if signed and lv == -(1 << (bits - 1)) and rv == -1:
+                raise ValueError("remainder overflow on MIN % -1")
+        rem = abs(lv) % abs(rv)
+        return (-rem if lv < 0 else rem), res_ty
+
     def parse(self) -> int | None:
         if not self.tokens:
             return None
         try:
-            val = self._bitor()
+            ast = self._bitor()
             if self.i != len(self.tokens):
                 return None
+            inner_ty = self._infer_ty(ast)
+            if self.default_type is None:
+                top_ty = inner_ty
+            elif inner_ty is None:
+                top_ty = self.default_type
+            else:
+                top_ty = self._merge_types(self.default_type, inner_ty)
+            if top_ty is _TYPE_ERROR:
+                return None
+            val, _ = self._eval(ast, top_ty)
             if abs(val) > (1 << 128):
                 return None
             return val
@@ -367,96 +574,78 @@ class _ConstExprParser:
         self.i += 1
         return t
 
-    def _bitor(self) -> int:
-        v = self._bitxor()
+    def _bitor(self) -> tuple[Any, ...]:
+        node = self._bitxor()
         while self._peek() == "|":
             self._take()
-            v |= self._bitxor()
-        return v
+            node = ("bin", "|", node, self._bitxor())
+        return node
 
-    def _bitxor(self) -> int:
-        v = self._bitand()
+    def _bitxor(self) -> tuple[Any, ...]:
+        node = self._bitand()
         while self._peek() == "^":
             self._take()
-            v ^= self._bitand()
-        return v
+            node = ("bin", "^", node, self._bitand())
+        return node
 
-    def _bitand(self) -> int:
-        v = self._shift()
+    def _bitand(self) -> tuple[Any, ...]:
+        node = self._shift()
         while self._peek() == "&":
             self._take()
-            v &= self._shift()
-        return v
+            node = ("bin", "&", node, self._shift())
+        return node
 
-    def _shift(self) -> int:
-        v = self._add()
+    def _shift(self) -> tuple[Any, ...]:
+        node = self._add()
         while self._peek() in ("<<", ">>"):
             op = self._take()
-            r = self._add()
-            if r < 0 or r > 128:
-                raise ValueError("shift out of bounds")
-            v = (v << r) if op == "<<" else (v >> r)
-        return v
+            node = ("bin", op, node, self._add())
+        return node
 
-    def _add(self) -> int:
-        v = self._mul()
+    def _add(self) -> tuple[Any, ...]:
+        node = self._mul()
         while self._peek() in ("+", "-"):
             op = self._take()
-            r = self._mul()
-            v = (v + r) if op == "+" else (v - r)
-        return v
+            node = ("bin", op, node, self._mul())
+        return node
 
-    def _mul(self) -> int:
-        v = self._unary()
+    def _mul(self) -> tuple[Any, ...]:
+        node = self._unary()
         while self._peek() in ("*", "/", "%"):
             op = self._take()
-            r = self._unary()
-            if op == "*":
-                v *= r
-            elif op == "/":
-                # Truncating integer division matching Rust semantics (exact for arbitrary-precision ints).
-                sign = -1 if (v < 0) ^ (r < 0) else 1
-                v = sign * (abs(v) // abs(r))
-            else:
-                # Truncating remainder matching Rust semantics (sign follows dividend).
-                rem = abs(v) % abs(r)
-                v = -rem if v < 0 else rem
-        return v
+            node = ("bin", op, node, self._unary())
+        return node
 
-    def _unary(self) -> int:
+    def _unary(self) -> tuple[Any, ...]:
         t = self._peek()
         if t == "+":
+            raise ValueError("unary '+' is not supported in Rust")
+        if t in ("-", "!"):
             self._take()
-            return self._unary()
-        if t == "-":
-            self._take()
-            return -self._unary()
-        if t == "!":
-            self._take()
-            return ~self._unary()
+            return ("unary", t, self._unary())
         return self._atom()
 
-    def _atom(self) -> int:
+    def _atom(self) -> tuple[Any, ...]:
         t = self._peek()
         if t is None:
             raise ValueError("unexpected eof")
         if t == "(":
             self._take()
-            v = self._bitor()
+            node = self._bitor()
             if self._peek() != ")":
                 raise ValueError("missing )")
             self._take()
-            return v
+            return node
         self._take()
-        val = _parse_int_literal(t)
-        if val is None:
+        parsed = _parse_int_literal_with_type(t)
+        if parsed is None:
             raise ValueError("non-integer token")
-        return val
+        return ("lit", parsed[0], parsed[1])
 
 
-def eval_pure_int_expr(expr: str) -> int | None:
+def eval_pure_int_expr(expr: str, int_type: str | None = None) -> int | None:
     """Evaluate a pure Rust integer expression, or return None if symbolic/complex."""
-    return _ConstExprParser(expr).parse()
+    return _ConstExprParser(expr, default_type=int_type).parse()
 
 
 # ---------------------------------------------------------------- helpers
@@ -690,11 +879,15 @@ def harvest_file(
     entries: list[dict[str, Any]] = []
 
     cfg_test_spans = _find_cfg_test_ranges(masked)
+    test_ranges = _find_test_ranges(masked, line_starts, force_test_origin)
+    test_fn_spans = [(b_open, b_close) for _, b_open, b_close in test_ranges]
 
     def in_test_region(offset: int) -> bool:
         if force_test_origin:
             return True
-        return any(s <= offset <= e for s, e in cfg_test_spans)
+        return any(s <= offset <= e for s, e in cfg_test_spans) or any(
+            s <= offset <= e for s, e in test_fn_spans
+        )
 
     if include_source and not force_test_origin:
         # 1. #[repr(...)] structs + fields
@@ -745,6 +938,8 @@ def harvest_file(
             raw_vars = _split_assert_args(masked, src, brace_open + 1, brace_close)
             raw_vars = [rv for rv in raw_vars if rv]
             variants: list[dict[str, Any]] = []
+            enum_int_m = re.search(r"\b([ui](?:8|16|32|64|128))\b", repr_spec)
+            enum_int_type = enum_int_m.group(1) if enum_int_m else None
             for rv in raw_vars:
                 rv_clean = re.sub(r"(?s)#\[[^\]]*\]\s*", "", rv).strip()
                 rv_clean = re.sub(r"(?m)^\s*//[^\n]*\n?", "", rv_clean).strip()
@@ -754,7 +949,7 @@ def harvest_file(
                     v_entry: dict[str, Any] = {"name": vm.group(1)}
                     if v_expr is not None:
                         v_entry["expr"] = v_expr
-                        v_val = eval_pure_int_expr(v_expr)
+                        v_val = eval_pure_int_expr(v_expr, int_type=enum_int_type)
                         if v_val is not None:
                             v_entry["value"] = v_val
                     variants.append(v_entry)
@@ -795,7 +990,7 @@ def harvest_file(
                     )
                 )
                 continue
-            eval_val = eval_pure_int_expr(rhs)
+            eval_val = eval_pure_int_expr(rhs, int_type=ty)
             rhs_masked = masked[m.start(3) : m.end(3)]
             is_bitflag = bool(re.search(r"<<|>>|\b0b[01_]+", rhs_masked))
             kind = "bitflag_shift" if is_bitflag else "const"
@@ -927,7 +1122,6 @@ def harvest_file(
 
     # 7. assert_eq! pairs inside #[test] functions
     if include_tests:
-        test_ranges = _find_test_ranges(masked, line_starts, force_test_origin)
         for fn_name, b_open, b_close in test_ranges:
             for m in _ASSERT_EQ_RE.finditer(masked, b_open, b_close):
                 paren_open = m.end() - 1
@@ -1001,13 +1195,14 @@ def harvest_crate(
         for p in rs_files:
             files_scanned += 1
             rel = p.relative_to(base).as_posix()
+            is_integration_test = "tests" in p.relative_to(crate_dir).parts[:-1]
             entries.extend(
                 harvest_file(
                     p,
                     rel,
                     include_source=include_source,
                     include_tests=include_tests,
-                    force_test_origin=force_test_origin,
+                    force_test_origin=force_test_origin or is_integration_test,
                 )
             )
     entries = _sort_and_dedup(entries)
